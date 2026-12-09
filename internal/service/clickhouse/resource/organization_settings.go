@@ -69,8 +69,6 @@ func (r *OrganizationSettingsResource) Schema(_ context.Context, _ resource.Sche
 	}
 }
 
-// pciEnabledFromAPI maps isPciEnabled from an API response onto the Terraform value. An absent field keeps a known
-// value and turns a planned unknown into null, so apply never leaves an unknown in state.
 func pciEnabledFromAPI(current types.Bool, apiValue *bool) types.Bool {
 	if apiValue != nil {
 		return types.BoolValue(*apiValue)
