@@ -7,4 +7,5 @@ import (
 type OrganizationSettingsResourceModel struct {
 	ID               types.String `tfsdk:"id"`
 	CoreDumpsEnabled types.Bool   `tfsdk:"core_dumps_enabled"`
+	PCIEnabled       types.Bool   `tfsdk:"pci_enabled"`
 }

@@ -51,3 +51,65 @@ func TestOrgResultUnmarshalsByocConfigAccountId(t *testing.T) {
 		t.Errorf("accountId = %q, want 123456789012", got)
 	}
 }
+
+func TestOrgResultUnmarshalsIsPciEnabled(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    *bool
+	}{
+		{name: "true", payload: `{"id":"o1","isPciEnabled":true}`, want: boolPtr(true)},
+		{name: "false", payload: `{"id":"o1","isPciEnabled":false}`, want: boolPtr(false)},
+		{name: "absent", payload: `{"id":"o1"}`, want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var org OrgResult
+			if err := json.Unmarshal([]byte(tt.payload), &org); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			switch {
+			case tt.want == nil && org.IsPCIEnabled != nil:
+				t.Errorf("isPciEnabled = %v, want nil when absent from the response", *org.IsPCIEnabled)
+			case tt.want != nil && org.IsPCIEnabled == nil:
+				t.Errorf("isPciEnabled = nil, want a pointer to %v", *tt.want)
+			case tt.want != nil && *org.IsPCIEnabled != *tt.want:
+				t.Errorf("isPciEnabled = %v, want %v", *org.IsPCIEnabled, *tt.want)
+			}
+		})
+	}
+}
+
+// A nil IsPCIEnabled must leave the key out of the PATCH body, so that an unconfigured pci_enabled never turns PCI
+// compliance off; false must still be sent.
+func TestOrganizationUpdateMarshalsIsPciEnabledOnlyWhenSet(t *testing.T) {
+	tests := []struct {
+		name    string
+		update  OrganizationUpdate
+		present bool
+		want    string
+	}{
+		{name: "unset", update: OrganizationUpdate{}, present: false},
+		{name: "false", update: OrganizationUpdate{IsPCIEnabled: boolPtr(false)}, present: true, want: "false"},
+		{name: "true", update: OrganizationUpdate{IsPCIEnabled: boolPtr(true)}, present: true, want: "true"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := json.Marshal(tt.update)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(body, &raw); err != nil {
+				t.Fatalf("unmarshal %s: %v", body, err)
+			}
+			got, ok := raw["isPciEnabled"]
+			if ok != tt.present {
+				t.Fatalf("isPciEnabled present = %v, want %v in %s", ok, tt.present, body)
+			}
+			if ok && string(got) != tt.want {
+				t.Errorf("isPciEnabled = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}

@@ -10,6 +10,7 @@ import (
 type OrganizationUpdate struct {
 	PrivateEndpoints *OrgPrivateEndpointsUpdate `json:"privateEndpoints,omitempty"`
 	EnableCoreDumps  *bool                      `json:"enableCoreDumps,omitempty"`
+	IsPCIEnabled     *bool                      `json:"isPciEnabled,omitempty"`
 }
 
 type OrgResult struct {
@@ -18,6 +19,7 @@ type OrgResult struct {
 	Name             string                    `json:"name,omitempty"`
 	PrivateEndpoints []PrivateEndpoint         `json:"privateEndpoints,omitempty"`
 	EnableCoreDumps  *bool                     `json:"enableCoreDumps,omitempty"`
+	IsPCIEnabled     *bool                     `json:"isPciEnabled,omitempty"`
 	Capabilities     *OrganizationCapabilities `json:"capabilities,omitempty"`
 	ByocConfig       []ByocInfrastructure      `json:"byocConfig,omitempty"`
 }
