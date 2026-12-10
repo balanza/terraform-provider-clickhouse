@@ -5,7 +5,7 @@ subcategory: "ClickHouse Cloud"
 description: |-
   You can use the clickhouse_service resource to deploy ClickHouse cloud instances on supported cloud providers.
   Known limitations:
-  If you create a service with warehouse_id set and then remove warehouse_id attribute completely, the provider won't detect the change. If you want to make a secondary service become primary, remove the warehouse_id and taint it before applying.If you create a service with readonly flag set to true and then remove readonly flag completely, the provider won't detect the change. If you want to make a secondary service read write, explicitly set the readonly flag to false.
+  If you create a service with warehouse_id set and then remove warehouse_id attribute completely, the provider won't detect the change. If you want to make a secondary service become primary, remove the warehouse_id and taint it before applying.If you create a service with readonly flag set to true and then remove readonly flag completely, the provider won't detect the change. If you want to make a secondary service read write, explicitly set the readonly flag to false.data_warehouse_name is only used when the service is created, and ClickHouse Cloud does not return it, so it is not checked for drift. After an import, leave it out of the configuration or add it to lifecycle.ignore_changes.
 ---
 
 # clickhouse_service (Resource)
@@ -16,6 +16,7 @@ Known limitations:
 
 - If you create a service with `warehouse_id` set and then remove `warehouse_id` attribute completely, the provider won't detect the change. If you want to make a secondary service become primary, remove the `warehouse_id` and taint it before applying.
 - If you create a service with `readonly` flag set to true and then remove `readonly` flag completely, the provider won't detect the change. If you want to make a secondary service read write, explicitly set the `readonly` flag to false.
+- `data_warehouse_name` is only used when the service is created, and ClickHouse Cloud does not return it, so it is not checked for drift. After an import, leave it out of the configuration or add it to `lifecycle.ignore_changes`.
 
 ## Example Usage
 
@@ -25,6 +26,9 @@ resource "clickhouse_service" "service" {
   cloud_provider = "aws"
   region         = "us-east-1"
   idle_scaling   = true
+
+  # Optional, create-only: name of the data warehouse this primary service creates.
+  data_warehouse_name = "My Warehouse"
 
   ip_access = [
     {
@@ -117,6 +121,7 @@ resource "clickhouse_service" "gen2_service" {
 - `backup_id` (String) ID of the backup to restore when creating new service. If specified, the service will be created as a restore operation
 - `byoc_id` (String) BYOC ID related to the cloud provider account you want to create this service into. When set, the per-replica memory fields (min_replica_memory_gb and max_replica_memory_gb) are required on create — a BYOC service cannot be sized via the deprecated min_total_memory_gb/max_total_memory_gb fields that non-BYOC production services accept.
 - `compliance_type` (String) Compliance type of the service. Can be 'hipaa', 'pci'. Required for organizations that wish to deploy their services in the hipaa/pci compliant environment. NOTE: hipaa/pci compliance should be enabled for your ClickHouse organization before using this field.
+- `data_warehouse_name` (String) Name of the data warehouse this service creates, with the service as its primary: up to 50 characters, unique in the organization (case-insensitive). Defaults to `<service name> warehouse`. Only used when the service is created; ClickHouse Cloud does not return it, so changing it, or adding it to an existing or imported service, is rejected at plan time. Cannot be set together with `warehouse_id`.
 - `deletion_protection` (Boolean) Prevent the service from being deleted. While `true`, `terraform destroy` and any change that replaces the service fail. To delete the service, first set this to `false` in its own apply. Removing the attribute from configuration leaves the current setting unchanged. Setting it to `true` when creating a service needs an API key that can delete all services in the organization, and changing it later needs delete permission on the service.
 - `double_sha1_password_hash` (String, Sensitive) Double SHA1 hash of password for connecting with the MySQL protocol. Cannot be specified if `password` or `password_wo` is specified.
 - `enable_core_dumps` (Boolean) Enable core dumps for the service.

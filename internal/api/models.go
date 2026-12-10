@@ -52,6 +52,7 @@ type Service struct {
 	Id                              string                        `json:"id,omitempty"`
 	BYOCId                          *string                       `json:"byocId,omitempty"`
 	DataWarehouseId                 *string                       `json:"dataWarehouseId,omitempty"`
+	DataWarehouseName               *string                       `json:"dataWarehouseName,omitempty"`
 	IsPrimary                       *bool                         `json:"isPrimary,omitempty"`
 	ReadOnly                        bool                          `json:"isReadonly"`
 	Name                            string                        `json:"name"`

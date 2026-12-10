@@ -194,6 +194,54 @@ func TestCreateService_horizontalBand(t *testing.T) {
 	}
 }
 
+// dataWarehouseName is create-only: a set name must reach POST /services as dataWarehouseName, and an unset
+// one must be left out so the API applies its own "<service name> warehouse" default.
+func TestCreateService_dataWarehouseName(t *testing.T) {
+	tests := []struct {
+		name     string
+		in       *string
+		wantSent bool
+	}{
+		{name: "set name is sent", in: strPtr("Analytics"), wantSent: true},
+		{name: "unset name is omitted", in: nil, wantSent: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotBody map[string]any
+			client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					t.Errorf("method = %s, want POST", r.Method)
+				}
+				raw, _ := io.ReadAll(r.Body)
+				if err := json.Unmarshal(raw, &gotBody); err != nil {
+					t.Fatalf("unmarshal request body: %v", err)
+				}
+				_, _ = w.Write([]byte(`{"result":{"service":{"id":"svc-1","name":"svc"},"password":"p"}}`))
+			})
+
+			_, _, err := client.CreateService(context.Background(), Service{
+				Name:              "svc",
+				Provider:          "aws",
+				Region:            "us-east-1",
+				Tier:              TierPPv2,
+				DataWarehouseName: tt.in,
+			})
+			if err != nil {
+				t.Fatalf("CreateService: %v", err)
+			}
+
+			got, present := gotBody["dataWarehouseName"]
+			switch {
+			case tt.wantSent && got != "Analytics":
+				t.Errorf("POST body dataWarehouseName = %v, want %q: %v", got, "Analytics", gotBody)
+			case !tt.wantSent && present:
+				t.Errorf("POST body unexpectedly carried dataWarehouseName = %v: %v", got, gotBody)
+			}
+		})
+	}
+}
+
 func TestListServices_HappyPath_NoFilter(t *testing.T) {
 	want := []Service{
 		{Id: "svc-1", Name: "one", Provider: "aws", Region: "us-east-1", State: "running", ClickHouseVersion: "24.5", CreatedAt: "t1"},

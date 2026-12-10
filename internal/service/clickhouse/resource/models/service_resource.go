@@ -287,6 +287,7 @@ type ServiceResourceModel struct {
 	SnapshotConfiguration           types.Object `tfsdk:"snapshot_configuration"`
 	ReplicaAwareRouting             types.Object `tfsdk:"replica_aware_routing"`
 	BackupID                        types.String `tfsdk:"backup_id"`
+	DataWarehouseName               types.String `tfsdk:"data_warehouse_name"`
 	ComplianceType                  types.String `tfsdk:"compliance_type"`
 	Tags                            types.Map    `tfsdk:"tags"`
 	EnableCoreDumps                 types.Bool   `tfsdk:"enable_core_dumps"`
@@ -297,6 +298,7 @@ func (m *ServiceResourceModel) Equals(b ServiceResourceModel) bool {
 	if !m.ID.Equal(b.ID) ||
 		!m.BYOCID.Equal(b.BYOCID) ||
 		!m.BackupID.Equal(b.BackupID) ||
+		!m.DataWarehouseName.Equal(b.DataWarehouseName) ||
 		!m.DataWarehouseID.Equal(b.DataWarehouseID) ||
 		!m.ReadOnly.Equal(b.ReadOnly) ||
 		!m.IsPrimary.Equal(b.IsPrimary) ||
