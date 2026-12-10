@@ -23,14 +23,19 @@ const postgresPrivateEndpointTestID = "1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b"
 
 // A local API for the Postgres private endpoint resources. It mirrors the
 // server: the private endpoint is `creating` until the first read, deletion
-// is reported as `deleting` once, and endpoints come back sorted by ID.
+// is reported as `deleting` once, and endpoints and regions come back sorted,
+// not in the order they were sent.
 type postgresPrivateEndpointMockAPI struct {
 	t        *testing.T
 	mu       sync.Mutex
 	server   *httptest.Server
 	endpoint *api.PostgresPrivateEndpoint
 	deleting bool
-	patches  int
+	patches  int // PATCHes of the allowed VPC endpoints
+	// POSTs, PATCHes of the supported regions, and whether the last POST
+	// carried supportedRegions.
+	posts, regionPatches int
+	postedRegions        bool
 }
 
 func newPostgresPrivateEndpointMockAPI(t *testing.T) *postgresPrivateEndpointMockAPI {
@@ -66,11 +71,24 @@ func (m *postgresPrivateEndpointMockAPI) handle(w http.ResponseWriter, r *http.R
 			m.write(w, http.StatusBadRequest, map[string]string{"error": "BAD_REQUEST: already exists"})
 			return
 		}
-		var body map[string]any
+		var body map[string]json.RawMessage
 		require.NoError(m.t, json.NewDecoder(r.Body).Decode(&body))
-		require.Empty(m.t, body, "a create sends no fields")
+		var regions []string
+		for key, value := range body {
+			if key != "supportedRegions" {
+				m.t.Errorf("unexpected create field %q", key)
+				continue
+			}
+			require.NoError(m.t, json.Unmarshal(value, &regions))
+		}
+		if regions == nil {
+			regions = []string{}
+		}
+		slices.Sort(regions)
+		_, m.postedRegions = body["supportedRegions"]
+		m.posts++
 		m.deleting = false
-		m.endpoint = &api.PostgresPrivateEndpoint{State: "creating", AllowedVpcEndpoints: []api.PostgresAllowedVpcEndpoint{}}
+		m.endpoint = &api.PostgresPrivateEndpoint{State: "creating", SupportedRegions: regions, AllowedVpcEndpoints: []api.PostgresAllowedVpcEndpoint{}}
 	case http.MethodGet:
 		switch {
 		case m.endpoint == nil:
@@ -94,13 +112,26 @@ func (m *postgresPrivateEndpointMockAPI) handle(w http.ResponseWriter, r *http.R
 		}
 		var body api.PostgresPrivateEndpointUpdate
 		require.NoError(m.t, json.NewDecoder(r.Body).Decode(&body))
-		require.NotNil(m.t, body.AllowedVpcEndpoints, "an update must set the allowed VPC endpoints")
-		endpoints := *body.AllowedVpcEndpoints
-		slices.SortFunc(endpoints, func(a, b api.PostgresAllowedVpcEndpoint) int {
-			return strings.Compare(a.VpcEndpointId, b.VpcEndpointId)
-		})
-		m.endpoint.AllowedVpcEndpoints = endpoints
-		m.patches++
+		switch {
+		case body.AllowedVpcEndpoints == nil && body.SupportedRegions == nil:
+			m.t.Errorf("an update must set at least one of allowedVpcEndpoints and supportedRegions")
+		case body.AllowedVpcEndpoints != nil && body.SupportedRegions != nil:
+			m.t.Errorf("an update must set only one list: each resource owns one")
+		}
+		if body.AllowedVpcEndpoints != nil {
+			endpoints := *body.AllowedVpcEndpoints
+			slices.SortFunc(endpoints, func(a, b api.PostgresAllowedVpcEndpoint) int {
+				return strings.Compare(a.VpcEndpointId, b.VpcEndpointId)
+			})
+			m.endpoint.AllowedVpcEndpoints = endpoints
+			m.patches++
+		}
+		if body.SupportedRegions != nil {
+			regions := append([]string{}, *body.SupportedRegions...)
+			slices.Sort(regions)
+			m.endpoint.SupportedRegions = regions
+			m.regionPatches++
+		}
 	case http.MethodDelete:
 		if m.endpoint == nil {
 			m.write(w, http.StatusNotFound, notFound)
@@ -114,6 +145,15 @@ func (m *postgresPrivateEndpointMockAPI) handle(w http.ResponseWriter, r *http.R
 }
 
 func (m *postgresPrivateEndpointMockAPI) config(endpoints string) string {
+	return m.configWith("", endpoints)
+}
+
+// configWith sets supported_regions to the HCL expression regions, or leaves
+// it out when regions is empty.
+func (m *postgresPrivateEndpointMockAPI) configWith(regions, endpoints string) string {
+	if regions != "" {
+		regions = "\n  supported_regions = " + regions
+	}
 	return fmt.Sprintf(`
 provider "clickhouse" {
   api_url         = %q
@@ -122,13 +162,13 @@ provider "clickhouse" {
   token_secret    = "mock-secret"
 }
 resource "clickhouse_postgres_private_endpoint" "test" {
-  postgres_id = %q
+  postgres_id = %q%s
 }
 resource "clickhouse_postgres_private_endpoint_attachment" "test" {
   postgres_id           = clickhouse_postgres_private_endpoint.test.postgres_id
   allowed_vpc_endpoints = %s
 }
-`, m.server.URL, postgresPrivateEndpointTestID, endpoints)
+`, m.server.URL, postgresPrivateEndpointTestID, regions, endpoints)
 }
 
 func (m *postgresPrivateEndpointMockAPI) check(patches int, ids ...string) resource.TestCheckFunc {
@@ -144,6 +184,35 @@ func (m *postgresPrivateEndpointMockAPI) check(patches int, ids ...string) resou
 		}
 		if m.patches != patches || !slices.Equal(got, ids) {
 			return fmt.Errorf("expected %d PATCHes and endpoints %v; got %d PATCHes and %v", patches, ids, m.patches, got)
+		}
+		return nil
+	}
+}
+
+// checkRegions checks the number of POSTs and region PATCHes and the regions
+// the mock holds.
+func (m *postgresPrivateEndpointMockAPI) checkRegions(posts, regionPatches int, regions ...string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.endpoint == nil {
+			return fmt.Errorf("private endpoint was deleted")
+		}
+		if m.posts != posts || m.regionPatches != regionPatches || !slices.Equal(m.endpoint.SupportedRegions, regions) {
+			return fmt.Errorf("expected %d POSTs, %d region PATCHes and regions %v; got %d POSTs, %d region PATCHes and %v",
+				posts, regionPatches, regions, m.posts, m.regionPatches, m.endpoint.SupportedRegions)
+		}
+		return nil
+	}
+}
+
+// checkPostedRegions checks whether the last POST carried supportedRegions.
+func (m *postgresPrivateEndpointMockAPI) checkPostedRegions(want bool) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.postedRegions != want {
+			return fmt.Errorf("expected supportedRegions in the create request: %t; got %t", want, m.postedRegions)
 		}
 		return nil
 	}
@@ -176,6 +245,10 @@ func TestAccPostgresPrivateEndpointLifecycle(t *testing.T) {
 				Config: mock.config(`{ "vpce-0123456789abcdef1" = { description = "app" }, ` + batch + ` }`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					mock.check(1, "vpce-0123456789abcdef0=", "vpce-0123456789abcdef1=app"),
+					// An unset supported_regions is not sent and reads back empty.
+					mock.checkRegions(1, 0),
+					mock.checkPostedRegions(false),
+					resource.TestCheckResourceAttr(endpoint, "supported_regions.#", "0"),
 					resource.TestCheckResourceAttr(endpoint, "state", "available"),
 					resource.TestCheckResourceAttr(endpoint, "endpoint_service_name", "com.amazonaws.vpce.us-east-1.vpce-svc-0123456789abcdef0"),
 					resource.TestCheckResourceAttr(endpoint, "private_hostname", "pg-test.private.example.test"),
@@ -222,6 +295,72 @@ func TestAccPostgresPrivateEndpointLifecycle(t *testing.T) {
 	})
 }
 
+func TestAccPostgresPrivateEndpointSupportedRegions(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance tests skipped unless env 'TF_ACC' is set")
+	}
+	mock := newPostgresPrivateEndpointMockAPI(t)
+	const endpoint = "clickhouse_postgres_private_endpoint.test"
+	both := mock.configWith(`["us-west-2", "eu-west-1"]`, "{}")
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: postgresIPProviderFactories,
+		CheckDestroy:             mock.checkDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: both,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					mock.checkRegions(1, 0, "eu-west-1", "us-west-2"),
+					mock.checkPostedRegions(true),
+					resource.TestCheckResourceAttr(endpoint, "supported_regions.#", "2"),
+					resource.TestCheckTypeSetElemAttr(endpoint, "supported_regions.*", "us-west-2"),
+					resource.TestCheckTypeSetElemAttr(endpoint, "supported_regions.*", "eu-west-1"),
+				),
+			},
+			// The API returns the regions in another order: no diff.
+			{Config: both, PlanOnly: true},
+			{
+				// Removing a region updates in place: still one POST.
+				Config: mock.configWith(`["us-west-2"]`, "{}"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					mock.checkRegions(1, 1, "us-west-2"),
+					resource.TestCheckResourceAttr(endpoint, "supported_regions.#", "1"),
+				),
+			},
+			{
+				// Leaving the attribute out sends nothing and removes nothing.
+				Config: mock.config("{}"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					mock.checkRegions(1, 1, "us-west-2"),
+					resource.TestCheckResourceAttr(endpoint, "supported_regions.#", "1"),
+				),
+			},
+			{
+				// An empty set removes every region.
+				Config: mock.configWith(`[]`, "{}"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					mock.checkRegions(1, 2),
+					resource.TestCheckResourceAttr(endpoint, "supported_regions.#", "0"),
+				),
+			},
+			{
+				// A region added outside Terraform is removed again.
+				PreConfig: func() {
+					mock.mu.Lock()
+					defer mock.mu.Unlock()
+					mock.endpoint.SupportedRegions = append(mock.endpoint.SupportedRegions, "ap-south-1")
+				},
+				Config: mock.configWith(`[]`, "{}"),
+				Check:  mock.checkRegions(1, 3),
+			},
+			{
+				ResourceName: endpoint, ImportState: true, ImportStateId: postgresPrivateEndpointTestID,
+				ImportStateVerify: true, ImportStateVerifyIdentifierAttribute: "postgres_id",
+			},
+		},
+	})
+}
+
 // Real configs pass aws_vpc_endpoint.x.id, which is unknown until apply.
 func TestAccPostgresPrivateEndpointUnknownID(t *testing.T) {
 	if os.Getenv("TF_ACC") == "" {
@@ -259,6 +398,8 @@ func TestAccPostgresPrivateEndpointValidation(t *testing.T) {
 		{mock.config(`{ "vpce-0123456789ABCDEF0" = {} }`), `must\s+be\s+an\s+AWS\s+VPC\s+endpoint\s+ID`},
 		{mock.config(`{ "vpce-0123456789abcdef0" = null }`), `Null\s+Map\s+Value`},
 		{mock.config(`{ "vpce-0123456789abcdef0" = { description = " app" } }`), `does\s+not\s+start\s+or\s+end\s+with\s+whitespace`},
+		{mock.configWith(`["US-WEST-2"]`, "{}"), `must\s+be\s+an\s+AWS\s+region\s+ID`},
+		{mock.configWith(`["us-west-2", null]`, "{}"), `Null\s+Set\s+Value`},
 		{mock.config(`{ "vpce-0123456789abcdef0" = { description = "two\nlines" } }`), `must\s+be\s+one\s+line\s+of\s+printable\s+characters`},
 		{mock.config(fmt.Sprintf(`{ "vpce-0123456789abcdef0" = { description = %q } }`, strings.Repeat("x", 256))), `character\s+count\s+must\s+be\s+at\s+most\s+255`},
 	} {

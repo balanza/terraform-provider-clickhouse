@@ -6,12 +6,19 @@ description: |-
   ~> Note: This resource is in beta and its behavior may change in future provider versions.
   Creates a private endpoint service for ClickHouse Cloud Managed Postgres https://clickhouse.com/cloud/postgres,
   so VPC endpoints in your AWS account can connect over AWS PrivateLink:
-  Create this resource. It waits until the service is available, which takes about 5 to 10 minutes.Create an aws_vpc_endpoint with service_name = endpoint_service_name in the Postgres service's region.Allow the VPC endpoint with clickhouse_postgres_private_endpoint_attachment.Once AWS shows the VPC endpoint as available, turn on its private DNS. The VPC also needs DNS hostnames and
+  Create this resource. It waits until the service is available, which takes about 5 to 10 minutes.Create an aws_vpc_endpoint with service_name = endpoint_service_name in the Postgres service's region.
+  A VPC endpoint in another AWS region needs that region in supported_regions, and service_region on the
+  aws_vpc_endpoint set to the Postgres service's region.Allow the VPC endpoint with clickhouse_postgres_private_endpoint_attachment.Once AWS shows the VPC endpoint as available, turn on its private DNS. The VPC also needs DNS hostnames and
   DNS resolution turned on.Connect to private_hostname from that VPC.
   ~> Note: Postgres private endpoints are available only for AWS Postgres services, and only once they are enabled
   for your organization. Contact ClickHouse support to enable access.
   Supported lifecycle
-  CreateReadDelete. Deleting waits until the private endpoint service is gone.Import by Postgres service ID
+  
+  Create
+  Read
+  Update: changing supported_regions updates the private endpoint service in place.
+  Delete. Deleting waits until the private endpoint service is gone.
+  Import by Postgres service ID
   Changing postgres_id replaces the private endpoint service.
 ---
 
@@ -24,6 +31,8 @@ so VPC endpoints in your AWS account can connect over AWS PrivateLink:
 
 1. Create this resource. It waits until the service is available, which takes about 5 to 10 minutes.
 2. Create an `aws_vpc_endpoint` with `service_name = endpoint_service_name` in the Postgres service's region.
+   A VPC endpoint in another AWS region needs that region in `supported_regions`, and `service_region` on the
+   `aws_vpc_endpoint` set to the Postgres service's region.
 3. Allow the VPC endpoint with `clickhouse_postgres_private_endpoint_attachment`.
 4. Once AWS shows the VPC endpoint as available, turn on its private DNS. The VPC also needs DNS hostnames and
    DNS resolution turned on.
@@ -35,8 +44,13 @@ for your organization. Contact ClickHouse support to enable access.
 ## Supported lifecycle
 
 - Create
+
 - Read
+
+- Update: changing `supported_regions` updates the private endpoint service in place.
+
 - Delete. Deleting waits until the private endpoint service is gone.
+
 - Import by Postgres service ID
 
 Changing `postgres_id` replaces the private endpoint service.
@@ -50,6 +64,9 @@ resource "clickhouse_postgres_service" "example" {
 
 resource "clickhouse_postgres_private_endpoint" "example" {
   postgres_id = clickhouse_postgres_service.example.id
+
+  # VPC endpoints in these AWS regions can connect too. Requires cross-region private endpoints for the organization.
+  supported_regions = ["us-west-2", "us-east-2"]
 }
 
 resource "aws_vpc_endpoint" "postgres" {
@@ -78,6 +95,10 @@ output "postgres_private_hostname" {
 ### Required
 
 - `postgres_id` (String) ID of the AWS Postgres service. Changing it replaces the private endpoint service.
+
+### Optional
+
+- `supported_regions` (Set of String) AWS region IDs, other than the Postgres service's region, from which VPC endpoints can connect, such as `us-west-2`. The service's region is always supported and must not be listed. Requires cross-region private endpoints to be enabled for the organization. Changing it updates the private endpoint service in place; an empty set removes every region. If not set, Terraform leaves the regions as they are.
 
 ### Read-Only
 

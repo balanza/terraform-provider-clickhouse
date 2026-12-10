@@ -4,6 +4,9 @@ resource "clickhouse_postgres_service" "example" {
 
 resource "clickhouse_postgres_private_endpoint" "example" {
   postgres_id = clickhouse_postgres_service.example.id
+
+  # VPC endpoints in these AWS regions can connect too. Requires cross-region private endpoints for the organization.
+  supported_regions = ["us-west-2", "us-east-2"]
 }
 
 resource "aws_vpc_endpoint" "postgres" {

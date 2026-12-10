@@ -29,6 +29,7 @@ func TestPostgresPrivateEndpoint_Requests(t *testing.T) {
 		State:               PostgresPrivateEndpointStateAvailable,
 		EndpointServiceName: "com.amazonaws.vpce.us-east-1.vpce-svc-0123456789abcdef0",
 		PrivateHostname:     "pg.private.example.com",
+		SupportedRegions:    []string{"us-west-2"},
 		AllowedVpcEndpoints: []PostgresAllowedVpcEndpoint{{VpcEndpointId: "vpce-0123456789abcdef0", Description: "app"}},
 	}
 	var requests []string
@@ -43,16 +44,27 @@ func TestPostgresPrivateEndpoint_Requests(t *testing.T) {
 	})
 	ctx := context.Background()
 	none := []PostgresAllowedVpcEndpoint{}
+	regions := []string{"us-west-2"}
+	noRegions := []string{}
 
 	for name, call := range map[string]func() (*PostgresPrivateEndpoint, error){
 		"get": func() (*PostgresPrivateEndpoint, error) {
 			return client.GetPostgresPrivateEndpoint(ctx, testPostgresID)
 		},
 		"create": func() (*PostgresPrivateEndpoint, error) {
-			return client.CreatePostgresPrivateEndpoint(ctx, testPostgresID)
+			return client.CreatePostgresPrivateEndpoint(ctx, testPostgresID, PostgresPrivateEndpointCreate{})
+		},
+		"create with regions": func() (*PostgresPrivateEndpoint, error) {
+			return client.CreatePostgresPrivateEndpoint(ctx, testPostgresID, PostgresPrivateEndpointCreate{SupportedRegions: []string{"us-west-2"}})
 		},
 		"clear endpoints": func() (*PostgresPrivateEndpoint, error) {
 			return client.UpdatePostgresPrivateEndpoint(ctx, testPostgresID, PostgresPrivateEndpointUpdate{AllowedVpcEndpoints: &none})
+		},
+		"set regions": func() (*PostgresPrivateEndpoint, error) {
+			return client.UpdatePostgresPrivateEndpoint(ctx, testPostgresID, PostgresPrivateEndpointUpdate{SupportedRegions: &regions})
+		},
+		"clear regions": func() (*PostgresPrivateEndpoint, error) {
+			return client.UpdatePostgresPrivateEndpoint(ctx, testPostgresID, PostgresPrivateEndpointUpdate{SupportedRegions: &noRegions})
 		},
 	} {
 		got, err := call()
@@ -68,6 +80,9 @@ func TestPostgresPrivateEndpoint_Requests(t *testing.T) {
 		"GET ",
 		"POST {}",
 		`PATCH {"allowedVpcEndpoints":[]}`,
+		`POST {"supportedRegions":["us-west-2"]}`,
+		`PATCH {"supportedRegions":["us-west-2"]}`,
+		`PATCH {"supportedRegions":[]}`,
 	} {
 		if !slices.Contains(requests, want) {
 			t.Errorf("no request %q in %q", want, requests)
