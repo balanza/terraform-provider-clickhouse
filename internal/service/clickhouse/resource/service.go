@@ -86,6 +86,19 @@ func (r *ServiceResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
+			"data_warehouse_name": schema.StringAttribute{
+				Description: "Name of the data warehouse this service creates, with the service as its primary: up to 50 characters, unique in the organization (case-insensitive). " +
+					"Defaults to `<service name> warehouse`. Only used when the service is created; ClickHouse Cloud does not return it, so changing it, or adding it to an existing or imported service, is rejected at plan time. " +
+					"Cannot be set together with `warehouse_id`.",
+				Optional: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthBetween(1, 50),
+					stringvalidator.ConflictsWith(path.Expressions{path.MatchRoot("warehouse_id")}...),
+				},
+			},
 			"byoc_id": schema.StringAttribute{
 				Description: "BYOC ID related to the cloud provider account you want to create this service into. When set, the per-replica memory fields (min_replica_memory_gb and max_replica_memory_gb) are required on create — a BYOC service cannot be sized via the deprecated min_total_memory_gb/max_total_memory_gb fields that non-BYOC production services accept.",
 				Optional:    true,
@@ -788,6 +801,14 @@ func (r *ServiceResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 				path.Root("backup_id"),
 				"Invalid Update",
 				"ClickHouse does not support changing Backup ID for a service",
+			)
+		}
+
+		if !plan.DataWarehouseName.Equal(state.DataWarehouseName) {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("data_warehouse_name"),
+				"Invalid Update",
+				"ClickHouse does not support changing the data warehouse name of an existing service. It is only used when the service is created.",
 			)
 		}
 
@@ -1606,6 +1627,10 @@ func (r *ServiceResource) Create(ctx context.Context, req resource.CreateRequest
 
 	if !plan.BackupID.IsUnknown() && !plan.BackupID.IsNull() {
 		service.BackupID = plan.BackupID.ValueStringPointer()
+	}
+
+	if !plan.DataWarehouseName.IsUnknown() && !plan.DataWarehouseName.IsNull() {
+		service.DataWarehouseName = plan.DataWarehouseName.ValueStringPointer()
 	}
 
 	if !plan.ReleaseChannel.IsUnknown() && !plan.ReleaseChannel.IsNull() {
@@ -2799,6 +2824,7 @@ func (r *ServiceResource) UpgradeState(ctx context.Context) map[int64]resource.S
 					ID:                     priorStateData.ID,
 					BYOCID:                 priorStateData.BYOCID,
 					BackupID:               types.StringNull(),
+					DataWarehouseName:      types.StringNull(),
 					DataWarehouseID:        priorStateData.DataWarehouseID,
 					IsPrimary:              priorStateData.IsPrimary,
 					ReadOnly:               priorStateData.ReadOnly,

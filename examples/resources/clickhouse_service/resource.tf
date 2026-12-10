@@ -4,6 +4,9 @@ resource "clickhouse_service" "service" {
   region         = "us-east-1"
   idle_scaling   = true
 
+  # Optional, create-only: name of the data warehouse this primary service creates.
+  data_warehouse_name = "My Warehouse"
+
   ip_access = [
     {
       source      = "192.168.2.63"

@@ -17,6 +17,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -3679,4 +3681,269 @@ func TestServiceResource_syncReplicaAwareRouting(t *testing.T) {
 			t.Error("an absent block should stay unset")
 		}
 	})
+}
+
+// data_warehouse_name is create-only, like backup_id: optional, never computed, and replace-on-change (which
+// ModifyPlan turns into a plan-time error so a service is never recreated over its warehouse name).
+func TestServiceResource_Schema_dataWarehouseName(t *testing.T) {
+	ctx := context.Background()
+	sch := buildServiceSchema(t, ctx, &ServiceResource{})
+
+	dwn, ok := sch.Attributes["data_warehouse_name"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("data_warehouse_name is %T, want schema.StringAttribute", sch.Attributes["data_warehouse_name"])
+	}
+	if !dwn.Optional || dwn.Computed || dwn.Required {
+		t.Errorf("data_warehouse_name: Optional=%v Computed=%v Required=%v, want Optional only", dwn.Optional, dwn.Computed, dwn.Required)
+	}
+	if len(dwn.PlanModifiers) != 1 {
+		t.Fatalf("data_warehouse_name has %d plan modifiers, want 1 (RequiresReplace)", len(dwn.PlanModifiers))
+	}
+	if got, want := dwn.PlanModifiers[0].Description(ctx), stringplanmodifier.RequiresReplace().Description(ctx); got != want {
+		t.Errorf("data_warehouse_name plan modifier = %q, want RequiresReplace (%q)", got, want)
+	}
+}
+
+func TestServiceResource_dataWarehouseNameValidators(t *testing.T) {
+	ctx := context.Background()
+	sch := buildServiceSchema(t, ctx, &ServiceResource{})
+
+	dwn, ok := sch.Attributes["data_warehouse_name"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("data_warehouse_name is %T, want schema.StringAttribute", sch.Attributes["data_warehouse_name"])
+	}
+
+	const (
+		lengthSummary   = "Invalid Attribute Value Length"
+		conflictSummary = "Invalid Attribute Combination"
+	)
+
+	tests := []struct {
+		name        string
+		value       types.String
+		warehouseID types.String
+		wantSummary string // empty: no error
+	}{
+		{name: "plain name without warehouse_id", value: types.StringValue("Analytics"), warehouseID: types.StringNull()},
+		{name: "empty string", value: types.StringValue(""), warehouseID: types.StringNull(), wantSummary: lengthSummary},
+		{name: "51 ASCII characters", value: types.StringValue(strings.Repeat("a", 51)), warehouseID: types.StringNull(), wantSummary: lengthSummary},
+		// 50 characters but 100 bytes: the API limit counts characters, so this must pass.
+		{name: "50 two-byte characters", value: types.StringValue(strings.Repeat("é", 50)), warehouseID: types.StringNull()},
+		{name: "set together with warehouse_id", value: types.StringValue("Analytics"), warehouseID: types.StringValue("wh-1"), wantSummary: conflictSummary},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := test.NewUpdater(encodableInitialState()).Update(func(s *models.ServiceResourceModel) {
+				s.DataWarehouseName = tt.value
+				s.DataWarehouseID = tt.warehouseID
+			}).Get()
+			encoded := tfsdk.Plan{Schema: sch}
+			if d := encoded.Set(ctx, &cfg); d.HasError() {
+				t.Fatalf("encoding config failed: %v", d.Errors())
+			}
+			req := validator.StringRequest{
+				Path:           path.Root("data_warehouse_name"),
+				PathExpression: path.MatchRoot("data_warehouse_name"),
+				ConfigValue:    tt.value,
+				Config:         tfsdk.Config{Schema: sch, Raw: encoded.Raw},
+			}
+
+			var diags diag.Diagnostics
+			for _, v := range dwn.Validators {
+				resp := &validator.StringResponse{}
+				v.ValidateString(ctx, req, resp)
+				diags.Append(resp.Diagnostics...)
+			}
+
+			if tt.wantSummary == "" {
+				if diags.HasError() {
+					t.Errorf("unexpected validation errors: %v", diags.Errors())
+				}
+				return
+			}
+			if len(diags.Errors()) != 1 || diags.Errors()[0].Summary() != tt.wantSummary {
+				t.Errorf("validation errors = %v, want exactly one %q", diags.Errors(), tt.wantSummary)
+			}
+		})
+	}
+}
+
+// The API takes dataWarehouseName on create but never returns it, so the planned value must reach the POST
+// body and survive the post-create sync into state.
+func TestServiceResource_Create_dataWarehouseName(t *testing.T) {
+	ctx := context.Background()
+	r := &ServiceResource{}
+	sch := buildServiceSchema(t, ctx, r)
+
+	warehouseName := "Analytics"
+
+	tests := []struct {
+		name      string
+		plan      types.String
+		wantSent  *string
+		wantState types.String
+	}{
+		{
+			name:      "configured name is sent to the API and kept in state",
+			plan:      types.StringValue(warehouseName),
+			wantSent:  &warehouseName,
+			wantState: types.StringValue(warehouseName),
+		},
+		{
+			name:      "unconfigured name is omitted from the API payload",
+			plan:      types.StringNull(),
+			wantSent:  nil,
+			wantState: types.StringNull(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			createResp := getBaseResponse("svc-new")
+			createResp.State = api.StateRunning
+			// The GET response never carries the warehouse name.
+			syncResp := createResp
+			syncResp.DataWarehouseName = nil
+
+			var sentName *string
+			mc := minimock.NewController(t)
+			apiClientMock := api.NewClientMock(mc).
+				CreateServiceMock.Set(func(_ context.Context, s api.Service) (*api.Service, string, error) {
+				sentName = s.DataWarehouseName
+				return &createResp, "api-generated-secret", nil
+			}).
+				WaitForServiceStateMock.Return(nil).
+				GetServiceMock.Return(&syncResp, nil)
+
+			r.client = apiClientMock
+
+			plan := test.NewUpdater(encodableInitialState()).Update(func(s *models.ServiceResourceModel) {
+				s.DataWarehouseName = tt.plan
+				s.BackupConfiguration = types.ObjectNull(models.BackupConfiguration{}.ObjectType().AttrTypes)
+				// Computed with no prior state: the framework plans this as unknown.
+				s.GeneratedPassword = types.StringUnknown()
+			}).Get()
+
+			planVal := tfsdk.Plan{Schema: sch}
+			if d := planVal.Set(ctx, &plan); d.HasError() {
+				t.Fatalf("encoding plan: %v", d.Errors())
+			}
+			req := resource.CreateRequest{
+				Plan:   planVal,
+				Config: tfsdk.Config{Schema: sch, Raw: planVal.Raw},
+			}
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: sch}}
+			r.Create(ctx, req, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("Create returned errors: %v", resp.Diagnostics.Errors())
+			}
+
+			switch {
+			case tt.wantSent == nil && sentName != nil:
+				t.Errorf("data warehouse name sent to API = %q, want omitted", *sentName)
+			case tt.wantSent != nil && sentName == nil:
+				t.Errorf("data warehouse name omitted from API payload, want %q", *tt.wantSent)
+			case tt.wantSent != nil && *sentName != *tt.wantSent:
+				t.Errorf("data warehouse name sent to API = %q, want %q", *sentName, *tt.wantSent)
+			}
+
+			var out models.ServiceResourceModel
+			if d := resp.State.Get(ctx, &out); d.HasError() {
+				t.Fatalf("decoding post-apply state: %v", d.Errors())
+			}
+			if !out.DataWarehouseName.Equal(tt.wantState) {
+				t.Errorf("data_warehouse_name in state = %v, want %v", out.DataWarehouseName, tt.wantState)
+			}
+		})
+	}
+}
+
+// Any change to data_warehouse_name on an existing service, including adding it after an import (null
+// state) or planning an unknown, is rejected at plan time instead of replacing the service.
+func TestServiceResource_ModifyPlan_dataWarehouseName(t *testing.T) {
+	ctx := context.Background()
+	r := &ServiceResource{}
+	sch := buildServiceSchema(t, ctx, r)
+	attrPath := path.Root("data_warehouse_name")
+
+	runErr := func(t *testing.T, state, config, plan models.ServiceResourceModel) diag.Diagnostics {
+		t.Helper()
+		stateVal := tfsdk.State{Schema: sch}
+		if d := stateVal.Set(ctx, &state); d.HasError() {
+			t.Fatalf("encoding state failed: %v", d.Errors())
+		}
+		configPlan := tfsdk.Plan{Schema: sch}
+		if d := configPlan.Set(ctx, &config); d.HasError() {
+			t.Fatalf("encoding config failed: %v", d.Errors())
+		}
+		planVal := tfsdk.Plan{Schema: sch}
+		if d := planVal.Set(ctx, &plan); d.HasError() {
+			t.Fatalf("encoding plan failed: %v", d.Errors())
+		}
+		req := resource.ModifyPlanRequest{
+			State:  stateVal, // non-null Raw => update
+			Plan:   planVal,
+			Config: tfsdk.Config{Schema: sch, Raw: configPlan.Raw},
+		}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: sch, Raw: planVal.Raw}}
+		r.ModifyPlan(ctx, req, resp)
+		return resp.Diagnostics
+	}
+
+	// A vertical production service that passes ModifyPlan unchanged without an API client.
+	base := func(name types.String) models.ServiceResourceModel {
+		return test.NewUpdater(encodableInitialState()).Update(func(s *models.ServiceResourceModel) {
+			s.Tier = types.StringValue(api.TierProduction)
+			s.AutoscalingMode = types.StringValue(api.AutoscalingModeVertical)
+			s.NumReplicas = types.Int64Value(3)
+			s.MinReplicaMemoryGb = types.Int64Value(8)
+			s.MaxReplicaMemoryGb = types.Int64Value(32)
+			s.MinReplicas = types.Int64Null()
+			s.MaxReplicas = types.Int64Null()
+			s.MinTotalMemoryGb = types.Int64Null()
+			s.MaxTotalMemoryGb = types.Int64Null()
+			s.DataWarehouseName = name
+		}).Get()
+	}
+
+	errorsAt := func(diags diag.Diagnostics, p path.Path) []diag.Diagnostic {
+		var out []diag.Diagnostic
+		for _, d := range diags.Errors() {
+			if withPath, ok := d.(diag.DiagnosticWithPath); ok && withPath.Path().Equal(p) {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+
+	tests := []struct {
+		name    string
+		state   types.String
+		config  types.String
+		plan    types.String
+		wantErr bool
+	}{
+		{name: "unchanged name", state: types.StringValue("A"), config: types.StringValue("A"), plan: types.StringValue("A")},
+		{name: "changed name", state: types.StringValue("A"), config: types.StringValue("B"), plan: types.StringValue("B"), wantErr: true},
+		{name: "name added after import", state: types.StringNull(), config: types.StringValue("A"), plan: types.StringValue("A"), wantErr: true},
+		{name: "name planned unknown", state: types.StringValue("A"), config: types.StringUnknown(), plan: types.StringUnknown(), wantErr: true},
+		{name: "never set", state: types.StringNull(), config: types.StringNull(), plan: types.StringNull()},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			diags := runErr(t, base(tt.state), base(tt.config), base(tt.plan))
+			got := errorsAt(diags, attrPath)
+			if !tt.wantErr {
+				if len(got) != 0 {
+					t.Errorf("unexpected errors at %s: %v", attrPath, got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Summary() != "Invalid Update" {
+				t.Errorf("errors at %s = %v, want exactly one %q", attrPath, got, "Invalid Update")
+			}
+		})
+	}
 }
