@@ -18,9 +18,13 @@ for your organization. Contact ClickHouse support to enable access.
 ## Supported lifecycle
 
 - Create
+
 - Read
+
 - Update: changing `supported_regions` updates the private endpoint service in place.
+
 - Delete. Deleting waits until the private endpoint service is gone.
+
 - Import by Postgres service ID
 
 Changing `postgres_id` replaces the private endpoint service.
