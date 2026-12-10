@@ -60,8 +60,23 @@ func (r *OrganizationSettingsResource) Schema(_ context.Context, _ resource.Sche
 				Optional:    true,
 				Computed:    true,
 			},
+			"pci_enabled": schema.BoolAttribute{
+				Description: "Whether PCI compliance is turned on for the organization. Creating a `clickhouse_service` with `compliance_type = \"pci\"` requires it. Turning it on requires the Enterprise tier; turning it off is always allowed, and existing PCI services keep running. If not specified, Terraform reads the organization's current setting and never changes it.",
+				Optional:    true,
+				Computed:    true,
+			},
 		},
 	}
+}
+
+func pciEnabledFromAPI(current types.Bool, apiValue *bool) types.Bool {
+	if apiValue != nil {
+		return types.BoolValue(*apiValue)
+	}
+	if current.IsUnknown() {
+		return types.BoolNull()
+	}
+	return current
 }
 
 // Configure adds the provider configured client to the resource.
@@ -106,17 +121,32 @@ func (r *OrganizationSettingsResource) ModifyPlan(ctx context.Context, req resou
 			return
 		}
 
-		// If core_dumps_enabled is not set, fetch current value from API
-		if plan.CoreDumpsEnabled.IsNull() || plan.CoreDumpsEnabled.IsUnknown() {
+		var configPCI types.Bool
+		diags = req.Config.GetAttribute(ctx, path.Root("pci_enabled"), &configPCI)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		// Show the organization's current value for attributes the plan does not set. pci_enabled is filled only
+		// when it is absent from the config: a config value that is unknown at plan time stays unknown.
+		fillCoreDumps := plan.CoreDumpsEnabled.IsNull() || plan.CoreDumpsEnabled.IsUnknown()
+		fillPCI := configPCI.IsNull()
+		if fillCoreDumps || fillPCI {
 			result, err := r.client.GetOrganization(ctx)
 			if err != nil {
 				resp.Diagnostics.AddWarning(
 					"Unable to fetch current organization settings",
 					"Could not retrieve current organization settings to show default values in plan: "+err.Error(),
 				)
-			} else if result.EnableCoreDumps != nil {
-				plan.CoreDumpsEnabled = types.BoolValue(*result.EnableCoreDumps)
-				// Update the plan with the fetched value
+			} else {
+				if fillCoreDumps && result.EnableCoreDumps != nil {
+					plan.CoreDumpsEnabled = types.BoolValue(*result.EnableCoreDumps)
+				}
+				if fillPCI && result.IsPCIEnabled != nil {
+					plan.PCIEnabled = types.BoolValue(*result.IsPCIEnabled)
+				}
+				// Update the plan with the fetched values
 				diags = resp.Plan.Set(ctx, plan)
 				resp.Diagnostics.Append(diags...)
 			}
@@ -155,6 +185,21 @@ func (r *OrganizationSettingsResource) Create(ctx context.Context, req resource.
 		hasChanges = true
 	}
 
+	// Gate pci_enabled on the config not the plan: ModifyPlan may have filled the plan with the setting read at
+	// plan time, and writing that back could undo a change made since the plan or flip a compliance flag the user
+	// never set.
+	var configPCI types.Bool
+	diags = req.Config.GetAttribute(ctx, path.Root("pci_enabled"), &configPCI)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !configPCI.IsNull() && !configPCI.IsUnknown() {
+		enabled := configPCI.ValueBool()
+		orgUpdate.IsPCIEnabled = &enabled
+		hasChanges = true
+	}
+
 	var result *api.OrgResult
 	var err error
 
@@ -186,6 +231,7 @@ func (r *OrganizationSettingsResource) Create(ctx context.Context, req resource.
 	if result.EnableCoreDumps != nil {
 		plan.CoreDumpsEnabled = types.BoolValue(*result.EnableCoreDumps)
 	}
+	plan.PCIEnabled = pciEnabledFromAPI(plan.PCIEnabled, result.IsPCIEnabled)
 
 	// Set state to fully populated data
 	diags = resp.State.Set(ctx, plan)
@@ -218,6 +264,7 @@ func (r *OrganizationSettingsResource) Read(ctx context.Context, req resource.Re
 	if result.EnableCoreDumps != nil {
 		state.CoreDumpsEnabled = types.BoolValue(*result.EnableCoreDumps)
 	}
+	state.PCIEnabled = pciEnabledFromAPI(state.PCIEnabled, result.IsPCIEnabled)
 
 	// Set refreshed state
 	diags = resp.State.Set(ctx, &state)
@@ -243,6 +290,12 @@ func (r *OrganizationSettingsResource) Update(ctx context.Context, req resource.
 		orgUpdate.EnableCoreDumps = &enabled
 	}
 
+	// An unconfigured pci_enabled is unknown in the plan, so it is never sent.
+	if !plan.PCIEnabled.IsNull() && !plan.PCIEnabled.IsUnknown() {
+		enabled := plan.PCIEnabled.ValueBool()
+		orgUpdate.IsPCIEnabled = &enabled
+	}
+
 	result, err := r.client.UpdateOrganization(ctx, orgUpdate)
 	if err != nil {
 		resp.Diagnostics.AddError(
@@ -258,6 +311,7 @@ func (r *OrganizationSettingsResource) Update(ctx context.Context, req resource.
 	if result.EnableCoreDumps != nil {
 		plan.CoreDumpsEnabled = types.BoolValue(*result.EnableCoreDumps)
 	}
+	plan.PCIEnabled = pciEnabledFromAPI(plan.PCIEnabled, result.IsPCIEnabled)
 
 	// Set state to fully populated data
 	diags = resp.State.Set(ctx, plan)
