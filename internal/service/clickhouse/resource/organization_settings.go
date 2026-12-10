@@ -61,7 +61,7 @@ func (r *OrganizationSettingsResource) Schema(_ context.Context, _ resource.Sche
 				Computed:    true,
 			},
 			"pci_enabled": schema.BoolAttribute{
-				Description: "Whether PCI compliance is turned on for the organization. Creating a `clickhouse_service` with `compliance_type = \"pci\"` requires it. Turning it on requires the Enterprise tier; turning it off is always allowed and existing PCI services keep running. If not specified, Terraform reads the organization's current setting and never changes it.",
+				Description: "Whether PCI compliance is turned on for the organization. Creating a `clickhouse_service` with `compliance_type = \"pci\"` requires it. Turning it on requires the Enterprise tier; turning it off is always allowed, and existing PCI services keep running. If not specified, Terraform reads the organization's current setting and never changes it.",
 				Optional:    true,
 				Computed:    true,
 			},
@@ -185,7 +185,7 @@ func (r *OrganizationSettingsResource) Create(ctx context.Context, req resource.
 		hasChanges = true
 	}
 
-	// Gate pci_enabled on the config, not the plan: ModifyPlan may have filled the plan with the setting read at
+	// Gate pci_enabled on the config not the plan: ModifyPlan may have filled the plan with the setting read at
 	// plan time, and writing that back could undo a change made since the plan or flip a compliance flag the user
 	// never set.
 	var configPCI types.Bool

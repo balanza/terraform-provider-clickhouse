@@ -45,7 +45,6 @@ func TestOrganizationSettingsResource_Schema(t *testing.T) {
 	}
 }
 
-// orgSettingsHarness builds the framework requests of the resource from models, and mocks its client.
 type orgSettingsHarness struct {
 	t      *testing.T
 	ctx    context.Context

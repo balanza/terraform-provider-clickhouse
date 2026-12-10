@@ -33,7 +33,7 @@ resource "clickhouse_organization_settings" "this" {
   # Enable core dumps collection for services in the organization
   core_dumps_enabled = true
 
-  # Turn on PCI compliance, needed for services with compliance_type = "pci". Requires the Enterprise tier.
+  # Turn on PCI compliance, needed for services with compliance_type = "pci", requires the Enterprise tier.
   pci_enabled = true
 }
 ```
@@ -44,7 +44,7 @@ resource "clickhouse_organization_settings" "this" {
 ### Optional
 
 - `core_dumps_enabled` (Boolean) Whether core dumps collection is enabled for services in the organization. Defaults to the organization's current setting if not specified.
-- `pci_enabled` (Boolean) Whether PCI compliance is turned on for the organization. Creating a `clickhouse_service` with `compliance_type = "pci"` requires it. Turning it on requires the Enterprise tier; turning it off is always allowed and existing PCI services keep running. If not specified, Terraform reads the organization's current setting and never changes it.
+- `pci_enabled` (Boolean) Whether PCI compliance is turned on for the organization. Creating a `clickhouse_service` with `compliance_type = "pci"` requires it. Turning it on requires the Enterprise tier; turning it off is always allowed, and existing PCI services keep running. If not specified, Terraform reads the organization's current setting and never changes it.
 
 ### Read-Only
 
