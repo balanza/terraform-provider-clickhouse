@@ -32,18 +32,26 @@ type PostgresAllowedVpcEndpoint struct {
 
 // PostgresPrivateEndpoint is the AWS private endpoint service of a Postgres
 // service. EndpointServiceName and PrivateHostname are empty until the API
-// sets them.
+// sets them. SupportedRegions lists the AWS regions, other than the service
+// region, from which VPC endpoints can connect.
 type PostgresPrivateEndpoint struct {
 	State               string                       `json:"state"`
 	EndpointServiceName string                       `json:"endpointServiceName,omitempty"`
 	PrivateHostname     string                       `json:"privateHostname,omitempty"`
+	SupportedRegions    []string                     `json:"supportedRegions"`
 	AllowedVpcEndpoints []PostgresAllowedVpcEndpoint `json:"allowedVpcEndpoints"`
+}
+
+// PostgresPrivateEndpointCreate is the body of a create request.
+type PostgresPrivateEndpointCreate struct {
+	SupportedRegions []string `json:"supportedRegions,omitempty"`
 }
 
 // PostgresPrivateEndpointUpdate is the body of an update request. A set field
 // replaces that list in full; a nil field is left unchanged.
 type PostgresPrivateEndpointUpdate struct {
 	AllowedVpcEndpoints *[]PostgresAllowedVpcEndpoint `json:"allowedVpcEndpoints,omitempty"`
+	SupportedRegions    *[]string                     `json:"supportedRegions,omitempty"`
 }
 
 // GetPostgresPrivateEndpoint fetches the private endpoint service of a
@@ -59,12 +67,13 @@ func (c *ClientImpl) GetPostgresPrivateEndpoint(ctx context.Context, postgresId 
 
 // CreatePostgresPrivateEndpoint creates the private endpoint service of a
 // Postgres service. It returns while the service is still `creating`.
-func (c *ClientImpl) CreatePostgresPrivateEndpoint(ctx context.Context, postgresId string) (*PostgresPrivateEndpoint, error) {
-	return c.sendPostgresPrivateEndpoint(ctx, http.MethodPost, postgresId, struct{}{})
+func (c *ClientImpl) CreatePostgresPrivateEndpoint(ctx context.Context, postgresId string, body PostgresPrivateEndpointCreate) (*PostgresPrivateEndpoint, error) {
+	return c.sendPostgresPrivateEndpoint(ctx, http.MethodPost, postgresId, body)
 }
 
-// UpdatePostgresPrivateEndpoint replaces the allowed VPC endpoints of the
-// private endpoint service of a Postgres service.
+// UpdatePostgresPrivateEndpoint replaces the allowed VPC endpoints, the
+// supported regions, or both, of the private endpoint service of a Postgres
+// service.
 func (c *ClientImpl) UpdatePostgresPrivateEndpoint(ctx context.Context, postgresId string, body PostgresPrivateEndpointUpdate) (*PostgresPrivateEndpoint, error) {
 	return c.sendPostgresPrivateEndpoint(ctx, http.MethodPatch, postgresId, body)
 }

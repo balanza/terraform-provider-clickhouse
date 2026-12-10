@@ -2,11 +2,14 @@ package resource
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	"github.com/gojuno/minimock/v3"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -57,7 +60,16 @@ func privateEndpointModel() models.PostgresPrivateEndpointResourceModel {
 		State:               types.StringValue("available"),
 		EndpointServiceName: types.StringValue(availablePrivateEndpoint.EndpointServiceName),
 		PrivateHostname:     types.StringValue(availablePrivateEndpoint.PrivateHostname),
+		SupportedRegions:    regionSet(),
 	}
+}
+
+func regionSet(regions ...string) types.Set {
+	values := make([]attr.Value, 0, len(regions))
+	for _, region := range regions {
+		values = append(values, types.StringValue(region))
+	}
+	return types.SetValueMust(types.StringType, values)
 }
 
 func TestPostgresPrivateEndpointCreate(t *testing.T) {
@@ -74,7 +86,7 @@ func TestPostgresPrivateEndpointCreate(t *testing.T) {
 			r := &PostgresPrivateEndpointResource{client: client}
 			s := resourceSchema(ctx, t, r)
 
-			client.CreatePostgresPrivateEndpointMock.Expect(ctx, testPrivateEndpointPostgresID).
+			client.CreatePostgresPrivateEndpointMock.Expect(ctx, testPrivateEndpointPostgresID, api.PostgresPrivateEndpointCreate{}).
 				Return(&api.PostgresPrivateEndpoint{State: "creating"}, nil)
 			client.WaitForPostgresPrivateEndpointMock.Set(func(_ context.Context, id string, done func(*api.PostgresPrivateEndpoint) bool, _ int) error {
 				require.Equal(t, testPrivateEndpointPostgresID, id)
@@ -91,6 +103,7 @@ func TestPostgresPrivateEndpointCreate(t *testing.T) {
 				State:               types.StringUnknown(),
 				EndpointServiceName: types.StringUnknown(),
 				PrivateHostname:     types.StringUnknown(),
+				SupportedRegions:    types.SetUnknown(types.StringType),
 			})
 			resp := resource.CreateResponse{State: emptyState(ctx, s)}
 			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: s.Schema, Raw: plan.Raw}}, &resp)
@@ -107,6 +120,161 @@ func TestPostgresPrivateEndpointCreate(t *testing.T) {
 			require.False(t, resp.Diagnostics.HasError(), "%v", resp.Diagnostics)
 			require.Equal(t, availablePrivateEndpoint.EndpointServiceName, got.EndpointServiceName.ValueString())
 			require.Equal(t, availablePrivateEndpoint.PrivateHostname, got.PrivateHostname.ValueString())
+			require.True(t, got.SupportedRegions.Equal(regionSet()), "an unset supported_regions is known and empty after apply: %v", got.SupportedRegions)
+		})
+	}
+}
+
+func TestPostgresPrivateEndpointSchema(t *testing.T) {
+	s := resourceSchema(context.Background(), t, &PostgresPrivateEndpointResource{})
+	attribute, ok := s.Schema.Attributes["supported_regions"].(schema.SetAttribute)
+	require.True(t, ok, "supported_regions is a set: %T", s.Schema.Attributes["supported_regions"])
+	require.Equal(t, types.StringType, attribute.ElementType)
+	require.True(t, attribute.Optional)
+	require.True(t, attribute.Computed)
+	require.Nil(t, attribute.Default, "a default would remove regions set outside Terraform")
+}
+
+func TestPostgresPrivateEndpointCreateSendsSupportedRegions(t *testing.T) {
+	ctx := context.Background()
+	client := api.NewClientMock(minimock.NewController(t))
+	r := &PostgresPrivateEndpointResource{client: client}
+	s := resourceSchema(ctx, t, r)
+
+	client.CreatePostgresPrivateEndpointMock.
+		Expect(ctx, testPrivateEndpointPostgresID, api.PostgresPrivateEndpointCreate{SupportedRegions: []string{"eu-west-1", "us-west-2"}}).
+		Return(&api.PostgresPrivateEndpoint{State: "creating", SupportedRegions: []string{"eu-west-1", "us-west-2"}}, nil)
+	client.WaitForPostgresPrivateEndpointMock.Return(nil)
+	available := *availablePrivateEndpoint
+	available.SupportedRegions = []string{"us-west-2", "eu-west-1"}
+	client.GetPostgresPrivateEndpointMock.Expect(ctx, testPrivateEndpointPostgresID).Return(&available, nil)
+
+	planned := regionSet("us-west-2", "eu-west-1")
+	plan := encodeState(ctx, t, s, models.PostgresPrivateEndpointResourceModel{
+		PostgresID:          types.StringValue(testPrivateEndpointPostgresID),
+		State:               types.StringUnknown(),
+		EndpointServiceName: types.StringUnknown(),
+		PrivateHostname:     types.StringUnknown(),
+		SupportedRegions:    planned,
+	})
+	resp := resource.CreateResponse{State: emptyState(ctx, s)}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: s.Schema, Raw: plan.Raw}}, &resp)
+	require.False(t, resp.Diagnostics.HasError(), "%v", resp.Diagnostics)
+
+	var got models.PostgresPrivateEndpointResourceModel
+	require.False(t, resp.State.Get(ctx, &got).HasError())
+	require.True(t, got.SupportedRegions.Equal(planned), "%v", got.SupportedRegions)
+}
+
+func TestPostgresPrivateEndpointUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		state    types.Set
+		plan     types.Set
+		send     *[]string // nil: no API call
+		wantBody string
+		err      error
+		want     types.Set
+	}{
+		{
+			name:  "removes a region",
+			state: regionSet("us-west-2", "eu-west-1"), plan: regionSet("us-west-2"),
+			send: &[]string{"us-west-2"}, wantBody: `{"supportedRegions":["us-west-2"]}`,
+			want: regionSet("us-west-2"),
+		},
+		{
+			name:  "an empty set removes every region",
+			state: regionSet("us-west-2"), plan: regionSet(),
+			send: &[]string{}, wantBody: `{"supportedRegions":[]}`,
+			want: regionSet(),
+		},
+		{name: "unchanged regions", state: regionSet("us-west-2"), plan: regionSet("us-west-2"), want: regionSet("us-west-2")},
+		{name: "not configured", state: regionSet("us-west-2"), plan: types.SetUnknown(types.StringType), want: regionSet("us-west-2")},
+		{
+			name:  "API error",
+			state: regionSet(), plan: regionSet("us-west-2"),
+			send: &[]string{"us-west-2"}, wantBody: `{"supportedRegions":["us-west-2"]}`,
+			err: errors.New("status: 403, body: forbidden"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := api.NewClientMock(minimock.NewController(t))
+			r := &PostgresPrivateEndpointResource{client: client}
+			s := resourceSchema(ctx, t, r)
+			if tc.send != nil {
+				client.UpdatePostgresPrivateEndpointMock.Set(func(_ context.Context, id string, body api.PostgresPrivateEndpointUpdate) (*api.PostgresPrivateEndpoint, error) {
+					require.Equal(t, testPrivateEndpointPostgresID, id)
+					require.Nil(t, body.AllowedVpcEndpoints, "the attachment owns the allowed VPC endpoints")
+					require.Equal(t, tc.send, body.SupportedRegions)
+					raw, err := json.Marshal(body)
+					require.NoError(t, err)
+					require.JSONEq(t, tc.wantBody, string(raw))
+					if tc.err != nil {
+						return nil, tc.err
+					}
+					return &api.PostgresPrivateEndpoint{State: "creating", SupportedRegions: *body.SupportedRegions}, nil
+				})
+			}
+
+			prior := privateEndpointModel()
+			prior.SupportedRegions = tc.state
+			planned := prior
+			planned.SupportedRegions = tc.plan
+			state := encodeState(ctx, t, s, prior)
+			plan := encodeState(ctx, t, s, planned)
+			resp := resource.UpdateResponse{State: tfsdk.State{Schema: s.Schema, Raw: plan.Raw}}
+			r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: s.Schema, Raw: plan.Raw}, State: state}, &resp)
+
+			if tc.err != nil {
+				require.True(t, resp.Diagnostics.HasError())
+				var summaries []string
+				for _, d := range resp.Diagnostics.Errors() {
+					summaries = append(summaries, d.Summary())
+				}
+				require.Contains(t, summaries, "Error updating Postgres private endpoint")
+				return
+			}
+			require.False(t, resp.Diagnostics.HasError(), "%v", resp.Diagnostics)
+			var got models.PostgresPrivateEndpointResourceModel
+			require.False(t, resp.State.Get(ctx, &got).HasError())
+			require.True(t, got.SupportedRegions.Equal(tc.want), "%v", got.SupportedRegions)
+			require.Equal(t, prior.State, got.State, "a transient state in the PATCH response is not saved")
+			require.Equal(t, prior.EndpointServiceName, got.EndpointServiceName)
+			require.Equal(t, prior.PrivateHostname, got.PrivateHostname)
+		})
+	}
+}
+
+func TestPostgresPrivateEndpointReadSupportedRegions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		regions []string
+		want    types.Set
+	}{
+		{name: "regions", regions: []string{"us-west-2"}, want: regionSet("us-west-2")},
+		{name: "missing list", regions: nil, want: regionSet()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := api.NewClientMock(minimock.NewController(t))
+			r := &PostgresPrivateEndpointResource{client: client}
+			s := resourceSchema(ctx, t, r)
+			endpoint := *availablePrivateEndpoint
+			endpoint.SupportedRegions = tc.regions
+			client.GetPostgresPrivateEndpointMock.Expect(ctx, testPrivateEndpointPostgresID).Return(&endpoint, nil)
+
+			prior := privateEndpointModel()
+			prior.SupportedRegions = types.SetNull(types.StringType)
+			state := encodeState(ctx, t, s, prior)
+			resp := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+			require.False(t, resp.Diagnostics.HasError(), "%v", resp.Diagnostics)
+
+			var got models.PostgresPrivateEndpointResourceModel
+			require.False(t, resp.State.Get(ctx, &got).HasError())
+			require.False(t, got.SupportedRegions.IsNull())
+			require.True(t, got.SupportedRegions.Equal(tc.want), "%v", got.SupportedRegions)
 		})
 	}
 }
@@ -224,5 +392,22 @@ func TestPostgresVpcEndpointValidation(t *testing.T) {
 		"\tapp":         false,
 	} {
 		require.Equal(t, valid, postgresVpcEndpointDescriptionRegexp.MatchString(description), "%q", description)
+	}
+}
+
+func TestPostgresAWSRegionIDValidation(t *testing.T) {
+	for region, valid := range map[string]bool{
+		"us-west-2":      true,
+		"us-gov-west-1":  true,
+		"ap-southeast-5": true,
+		"eusc-de-east-1": true,
+		"US-WEST-2":      false,
+		"us-west":        false,
+		" us-west-2":     false,
+		"us-west-2 ":     false,
+		"uswest2":        false,
+		"":               false,
+	} {
+		require.Equal(t, valid, awsRegionIDRegexp.MatchString(region), "%q", region)
 	}
 }

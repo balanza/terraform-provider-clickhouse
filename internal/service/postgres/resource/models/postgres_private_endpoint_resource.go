@@ -12,6 +12,7 @@ type PostgresPrivateEndpointResourceModel struct {
 	State               types.String `tfsdk:"state"`
 	EndpointServiceName types.String `tfsdk:"endpoint_service_name"`
 	PrivateHostname     types.String `tfsdk:"private_hostname"`
+	SupportedRegions    types.Set    `tfsdk:"supported_regions"`
 }
 
 // PostgresPrivateEndpointAttachmentResourceModel is the Terraform plan/state

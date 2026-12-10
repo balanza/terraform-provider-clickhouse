@@ -5,13 +5,16 @@ import (
 	_ "embed"
 	"fmt"
 	"regexp"
+	"slices"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -31,6 +34,11 @@ const postgresPrivateEndpointResourceName = "clickhouse_postgres_private_endpoin
 var postgresIDPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 var postgresIDValidators = []validator.String{stringvalidator.RegexMatches(postgresIDPattern, "must be a UUID")}
+
+// An AWS region ID such as `us-west-2`, `us-gov-west-1` or `eusc-de-east-1`.
+// Only lower case without whitespace, so the server cannot normalise a region
+// into a value that differs from the planned one.
+var awsRegionIDRegexp = regexp.MustCompile(`^[a-z]+(-[a-z]+)+-[0-9]+$`)
 
 var (
 	_ resource.Resource                = &PostgresPrivateEndpointResource{}
@@ -78,6 +86,19 @@ func (r *PostgresPrivateEndpointResource) Schema(_ context.Context, _ resource.S
 			"state":                 computed("State of the private endpoint service, such as `available`."),
 			"endpoint_service_name": computed("AWS endpoint service name. Use it as the `service_name` of an `aws_vpc_endpoint`."),
 			"private_hostname":      computed("Hostname for connecting to the Postgres service through an allowed VPC endpoint."),
+			"supported_regions": schema.SetAttribute{
+				Description: "AWS region IDs, other than the Postgres service's region, from which VPC endpoints can connect, such as `us-west-2`. " +
+					"The service's region is always supported and must not be listed. Requires cross-region private endpoints to be enabled for the organization. " +
+					"Changing it updates the private endpoint service in place; an empty set removes every region. If not set, Terraform leaves the regions as they are.",
+				Optional:    true,
+				Computed:    true,
+				ElementType: types.StringType,
+				Validators: []validator.Set{
+					setvalidator.NoNullValues(),
+					setvalidator.ValueStringsAre(stringvalidator.RegexMatches(awsRegionIDRegexp, "must be an AWS region ID such as us-west-2")),
+				},
+				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
+			},
 		},
 	}
 }
@@ -108,10 +129,35 @@ func isPostgresPrivateEndpointGone(e *api.PostgresPrivateEndpoint) bool {
 	return e == nil
 }
 
-func syncPostgresPrivateEndpoint(e *api.PostgresPrivateEndpoint, model *models.PostgresPrivateEndpointResourceModel) {
+func syncPostgresPrivateEndpoint(ctx context.Context, e *api.PostgresPrivateEndpoint, model *models.PostgresPrivateEndpointResourceModel) diag.Diagnostics {
 	model.State = types.StringValue(e.State)
 	model.EndpointServiceName = stringOrNull(e.EndpointServiceName)
 	model.PrivateHostname = stringOrNull(e.PrivateHostname)
+	regions, diags := supportedRegionsSet(ctx, e.SupportedRegions)
+	model.SupportedRegions = regions
+	return diags
+}
+
+// supportedRegionsSet returns the regions as a known set: a missing list is
+// empty, never null, so a planned unknown or a configured [] is always matched
+// after apply.
+func supportedRegionsSet(ctx context.Context, regions []string) (types.Set, diag.Diagnostics) {
+	if regions == nil {
+		regions = []string{}
+	}
+	return types.SetValueFrom(ctx, types.StringType, regions)
+}
+
+// plannedSupportedRegions returns the planned regions sorted, as a non-nil
+// slice so an empty set is sent as [] and clears every region.
+func plannedSupportedRegions(ctx context.Context, planned types.Set) ([]string, diag.Diagnostics) {
+	var regions []string
+	diags := planned.ElementsAs(ctx, &regions, false)
+	if regions == nil {
+		regions = []string{}
+	}
+	slices.Sort(regions)
+	return regions, diags
 }
 
 func stringOrNull(s string) types.String {
@@ -134,7 +180,19 @@ func (r *PostgresPrivateEndpointResource) Create(ctx context.Context, req resour
 	}
 	postgresID := plan.PostgresID.ValueString()
 
-	created, err := r.client.CreatePostgresPrivateEndpoint(ctx, postgresID)
+	// An unset supported_regions is unknown here: the body then has no
+	// regions and the API keeps its default.
+	var body api.PostgresPrivateEndpointCreate
+	if !plan.SupportedRegions.IsUnknown() && !plan.SupportedRegions.IsNull() {
+		regions, diags := plannedSupportedRegions(ctx, plan.SupportedRegions)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		body.SupportedRegions = regions
+	}
+
+	created, err := r.client.CreatePostgresPrivateEndpoint(ctx, postgresID, body)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error creating Postgres private endpoint",
@@ -142,7 +200,10 @@ func (r *PostgresPrivateEndpointResource) Create(ctx context.Context, req resour
 		)
 		return
 	}
-	syncPostgresPrivateEndpoint(created, &plan)
+	resp.Diagnostics.Append(syncPostgresPrivateEndpoint(ctx, created, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -177,17 +238,58 @@ func (r *PostgresPrivateEndpointResource) Read(ctx context.Context, req resource
 		)
 		return
 	}
-	syncPostgresPrivateEndpoint(e, &state)
+	resp.Diagnostics.Append(syncPostgresPrivateEndpoint(ctx, e, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// Update is never called: changing postgres_id replaces the resource, and
-// every other attribute is computed.
-func (r *PostgresPrivateEndpointResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError(
-		"Update Not Supported",
-		"Postgres private endpoints do not support updates. Changing postgres_id replaces the private endpoint service.",
-	)
+// Update replaces the supported regions. Changing postgres_id replaces the
+// resource and every other attribute is computed, so the regions are the only
+// change that reaches Update.
+func (r *PostgresPrivateEndpointResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	utils.BetaWarning(postgresPrivateEndpointResourceName, &resp.Diagnostics)
+
+	var plan, state models.PostgresPrivateEndpointResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	postgresID := plan.PostgresID.ValueString()
+
+	switch {
+	case plan.SupportedRegions.IsUnknown() || plan.SupportedRegions.IsNull():
+		// Not configured: leave the regions as they are.
+		plan.SupportedRegions = state.SupportedRegions
+	case !plan.SupportedRegions.Equal(state.SupportedRegions):
+		regions, diags := plannedSupportedRegions(ctx, plan.SupportedRegions)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		updated, err := r.client.UpdatePostgresPrivateEndpoint(ctx, postgresID, api.PostgresPrivateEndpointUpdate{SupportedRegions: &regions})
+		if err != nil {
+			resp.Diagnostics.AddError(
+				"Error updating Postgres private endpoint",
+				"Could not set the supported regions of the private endpoint service of Postgres service "+postgresID+": "+err.Error(),
+			)
+			return
+		}
+		supported, diags := supportedRegionsSet(ctx, updated.SupportedRegions)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		plan.SupportedRegions = supported
+	}
+
+	// state, endpoint_service_name and private_hostname keep their planned
+	// values, which are the prior state: a transient state in the PATCH
+	// response must not make the apply inconsistent. The next Read refreshes
+	// them.
+	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
 // Delete schedules deletion and waits until the private endpoint service is
@@ -243,6 +345,9 @@ func (r *PostgresPrivateEndpointResource) refresh(ctx context.Context, postgresI
 		)
 		return
 	}
-	syncPostgresPrivateEndpoint(e, model)
+	diags.Append(syncPostgresPrivateEndpoint(ctx, e, model)...)
+	if diags.HasError() {
+		return
+	}
 	diags.Append(state.Set(ctx, model)...)
 }
